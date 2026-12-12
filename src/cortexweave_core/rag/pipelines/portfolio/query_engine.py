@@ -57,18 +57,22 @@ def _load_reports() -> tuple[list[PortfolioReport], str, str]:
         session.close()
 
 
-async def answer_portfolio_query(question: str) -> dict:
+async def answer_portfolio_query(question: str, include_all_table_rows: bool = False) -> dict:
     """
     Answer a portfolio question through the deterministic portfolio query engine.
 
     This is the primary portfolio tool for generated agents. It uses the configured
     RAG_KNOWLEDGE_BASE_NAME and RAG_FAMILY_ID, builds a structured plan, and
     executes filtering, sorting, grouping, and ranking deterministically.
+
+    ``include_all_table_rows`` returns every table row with complete nested lists
+    (used to load the full table when a user opens it); the default returns the
+    highlighted rows only.
     """
-    return await asyncio.to_thread(_answer_portfolio_query_sync, question)
+    return await asyncio.to_thread(_answer_portfolio_query_sync, question, include_all_table_rows)
 
 
-def _answer_portfolio_query_sync(question: str) -> dict:
+def _answer_portfolio_query_sync(question: str, include_all_table_rows: bool = False) -> dict:
     reports, knowledge_base_name, family_id = _load_reports()
     if not reports:
         return {
@@ -88,6 +92,7 @@ def _answer_portfolio_query_sync(question: str) -> dict:
         context,
         knowledge_base_name=knowledge_base_name,
         family_id=family_id,
+        include_all_table_rows=include_all_table_rows,
     )
     if enrichment_answer:
         return {
@@ -122,6 +127,7 @@ def _enrichment_answer(
     context: dict[str, Any],
     knowledge_base_name: str | None = None,
     family_id: str | None = None,
+    include_all_table_rows: bool = False,
 ) -> dict[str, Any] | None:
     normalized = question.lower()
     if any(term in normalized for term in ("unresolved", "ambiguous", "could not resolve", "fund match")):
@@ -211,6 +217,10 @@ def _enrichment_answer(
         row_limit = requested_limit or DEFAULT_OVERLAP_ROWS
         rows = all_rows[:row_limit]
         response_rows = _compact_fund_overlap_rows(rows)
+        if include_all_table_rows:
+            table_rows = all_rows if requested_limit is None else rows
+        else:
+            table_rows = response_rows
         fund_scope = f"{fund_asset_bucket.lower()} mutual fund" if fund_asset_bucket else "fund"
         instrument_labels = _overlap_instrument_labels(instrument_nature)
         holder_label = f" for {', '.join(requested_holders)}" if requested_holders else ""
@@ -243,7 +253,7 @@ def _enrichment_answer(
                     ("shared_weighted_market_value", "Shared Value", "currency"),
                     ("stocks", instrument_labels["list"], "list"),
                 ],
-                response_rows,
+                table_rows,
                 default_sort={"key": "shared_portfolio_exposure_percent", "direction": "desc"},
                 actions=["csv_export"],
                 warnings=_fund_overlap_warnings(
@@ -251,11 +261,12 @@ def _enrichment_answer(
                     len(rows),
                     requested_limit is None,
                     instrument_labels["warning"],
+                    includes_all_rows=include_all_table_rows,
                 ),
                 total_rows=len(all_rows),
-                query_ref=_query_ref(question, knowledge_base_name, family_id),
+                query_ref=None if include_all_table_rows else _query_ref(question, knowledge_base_name, family_id),
                 row_key_fields=["fund_a", "fund_b"],
-                rows_complete=requested_limit is not None or len(rows) >= len(all_rows),
+                rows_complete=requested_limit is not None or include_all_table_rows or len(rows) >= len(all_rows),
                 nested_fields={"stocks": {"initial_limit": 0, "total_key": "shared_stocks"}},
                 exposure=exposure,
             )],
@@ -275,6 +286,7 @@ def _enrichment_answer(
         row_limit = requested_limit or DEFAULT_OVERLAP_ROWS
         rows = all_rows[:row_limit]
         can_load_full_table = requested_limit is None
+        table_rows = all_rows if include_all_table_rows and can_load_full_table else rows
         holder_label = f" for {', '.join(requested_holders)}" if requested_holders else ""
         security_labels = _security_exposure_labels(security_nature, overlap_only)
         return {
@@ -311,18 +323,18 @@ def _enrichment_answer(
                     ("max_pct_in_single_fund", "Max In Single Fund", "percent"),
                     ("funds", "Funds Holding It", "list"),
                 ],
-                rows,
+                table_rows,
                 default_sort={"key": "aggregate_portfolio_exposure_percent", "direction": "desc"},
                 actions=["csv_export"],
                 warnings=(
-                    _table_scope_warnings(len(all_rows), len(rows))
+                    _table_scope_warnings(len(all_rows), len(rows), include_all_table_rows)
                     if can_load_full_table
                     else _limit_warnings(len(all_rows), len(rows))
                 ),
                 total_rows=len(all_rows),
                 query_ref=_query_ref(question, knowledge_base_name, family_id),
                 row_key_fields=["stock_name"],
-                rows_complete=requested_limit is not None or len(rows) >= len(all_rows),
+                rows_complete=requested_limit is not None or include_all_table_rows or len(rows) >= len(all_rows),
                 nested_fields={"funds": {"initial_limit": 3, "total_key": "fund_count"}},
                 exposure=exposure,
             )],
@@ -598,18 +610,26 @@ def _fund_overlap_warnings(
     shown_rows: int,
     can_load_full_table: bool,
     instrument_label: str = "stock",
+    includes_all_rows: bool = False,
 ) -> list[str]:
-    warnings = _table_scope_warnings(total_rows, shown_rows) if can_load_full_table else _limit_warnings(total_rows, shown_rows)
-    warnings.append(
-        f"Shared {instrument_label} lists are capped to top "
-        f"{DEFAULT_SHARED_STOCKS_PER_PAIR} by portfolio exposure in this view."
+    warnings = (
+        _table_scope_warnings(total_rows, shown_rows, includes_all_rows)
+        if can_load_full_table
+        else _limit_warnings(total_rows, shown_rows)
     )
+    if not includes_all_rows:
+        warnings.append(
+            f"Shared {instrument_label} lists are capped to top "
+            f"{DEFAULT_SHARED_STOCKS_PER_PAIR} by portfolio exposure in this view."
+        )
     return warnings
 
 
-def _table_scope_warnings(total_rows: int, highlighted_rows: int) -> list[str]:
+def _table_scope_warnings(total_rows: int, highlighted_rows: int, includes_all_rows: bool = False) -> list[str]:
     if total_rows <= highlighted_rows:
         return []
+    if includes_all_rows:
+        return [f"Answer highlights top {highlighted_rows} rows by exposure; table contains all {total_rows} matches."]
     return [f"Answer highlights top {highlighted_rows} rows by exposure; open table to load and search all {total_rows} matches."]
 
 
